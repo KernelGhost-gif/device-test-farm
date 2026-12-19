@@ -84,7 +84,7 @@ class DeviceAgent:
         self.workspace_root = Path(workspace_root or Path.home() / ".cache" / "dtf" / "jobs").expanduser()
         self.workspace_root.mkdir(parents=True, exist_ok=True)
         self.allow_commands = allow_commands or set()
-        self.allow_adb_commands = allow_adb_commands or {"getprop", "pm", "dumpsys"}
+        self.allow_adb_commands = allow_adb_commands or {"getprop", "pm"}
         self.allowed_env = allowed_env or set()
         self.allowed_serial_ports = allowed_serial_ports or set()
         self.allow_adb_install = allow_adb_install

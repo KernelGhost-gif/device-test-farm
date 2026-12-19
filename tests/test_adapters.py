@@ -110,4 +110,4 @@ def test_local_adapter_blocks_systemctl_reboot_without_structured_authorization(
 def test_activity_manager_is_not_enabled_by_default(tmp_path):
     agent = DeviceAgent("http://127.0.0.1:1", "policy-test", simulate=True,
                         sim_kinds=("android",), workspace_root=str(tmp_path))
-    assert agent.allow_adb_commands == {"getprop", "pm", "dumpsys"}
+    assert agent.allow_adb_commands == {"getprop", "pm"}

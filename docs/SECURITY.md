@@ -14,7 +14,7 @@ Device Test Farm coordinates remote execution on computers and attached hardware
 
 - There is no API that accepts an unrestricted remote shell command. Local processes are argument arrays executed with `shell=False`; each executable must be locally allowlisted by the agent.
 - A local executable allowlist is not a sandbox. Allowing Python, a compiler, Git, a test runner or another interpreter trusts code run through that program.
-- Generic local execution blocks common privileged, device-control and system-changing executables. ADB, serial and other hardware operations must go through their dedicated adapters and local device-specific policy.
+- Generic local execution blocks common privileged, device-control and system-changing executables. ADB, serial and other hardware operations must go through their dedicated adapters and local device-specific policy. ADB shell defaults to `getprop` and read-only `pm` subcommands only; `am` and `dumpsys` require explicit `--allow-adb-command` opt-in because their command surfaces can change device state.
 - Linux and Android reboot requests require the job's `destructive: true`, local `--allow-destructive`, an exact `--destructive-device DEVICE_ID` and `--destructive-action reboot`. Firmware flashing is not implemented.
 - Git checkout requires an exact allowlisted HTTPS repository URL and a full 40- or 64-character commit ID. Git hooks, system/global config and LFS smudging are disabled for checkout.
 - Adapter plugins load into the agent process. Only install reviewed, pinned plugins from trusted sources. Plugin entry points do not provide process isolation.

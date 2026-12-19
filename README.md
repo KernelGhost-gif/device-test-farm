@@ -114,7 +114,7 @@ Supported selector fields are `kind`, `labels`, `arch`, `os`, `device_ids`, and 
 Built-in step adapters:
 
 - `local` / `linux`: argument-array process execution using an agent-local executable allowlist.
-- `adb`: `getprop`, explicitly allowlisted remote `shell` executable names, opt-in APK `install`, and opt-in exact-device `reboot`.
+- `adb`: `getprop`, explicitly allowlisted remote `shell` executable names, opt-in APK `install`, and opt-in exact-device `reboot`. The default remote shell allowlist is limited to `getprop` and read-only `pm` subcommands; `am` and `dumpsys` require explicit `--allow-adb-command` opt-in.
 - `serial`: `write_expect` console transactions on explicitly allowed local ports.
 - `qemu`: argument-array launch through the local executable allowlist on a QEMU-capable host.
 - `git`: checkout of an exact 40/64-character commit from an exact locally allowlisted credential-free HTTPS URL; checkout disables hooks, system/global Git config and LFS smudging.
