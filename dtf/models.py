@@ -96,7 +96,10 @@ def parse_job_spec(raw: str | bytes | dict[str, Any]) -> dict[str, Any]:
             if any(not isinstance(arg, (str, int, float)) or len(str(arg)) > MAX_ARG_LENGTH or "\x00" in str(arg) for arg in argv):
                 raise ValidationError(f"steps[{index}].argv contains an invalid argument")
             argv = [str(arg) for arg in argv]
-            if argv[0].lower() in DANGEROUS_WORDS:
+            executable = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if "/" in argv[0] or "\\" in argv[0]:
+                raise ValidationError(f"steps[{index}].argv[0] must be an executable name, not a filesystem path")
+            if executable in DANGEROUS_WORDS:
                 raise ValidationError(f"steps[{index}] invokes a blocked privileged/destructive command")
         elif not isinstance(action, str) or not action:
             raise ValidationError(f"steps[{index}] requires argv or a structured action")

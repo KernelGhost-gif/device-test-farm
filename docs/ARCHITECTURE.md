@@ -41,3 +41,10 @@ A step contains an adapter name and either an argv array or a structured action.
 ## Failure behavior
 
 Heartbeats extend active leases. A lost agent causes lease expiry; the controller requeues within attempt budget and records an audit event. Completed job results are immutable terminal states. Cancellation moves the controller record to `cancelled`; the next agent heartbeat signals cancellation and local process polling kills the direct child. Artifact integrity failures are rejected before persistence.
+
+
+## Lease fencing and cancellation
+
+The scheduler creates a fresh 256-bit random lease token for every attempt and stores only its SHA-256 digest. Agents must present the token when renewing a lease, uploading artifacts or publishing a result. A retry receives a new token; a late response from an old attempt cannot overwrite the current attempt's result.
+
+Cancelling a queued job is immediate. Cancelling a running job sets a cancellation-request flag but does not free its hardware lease. The next authenticated heartbeat returns that job ID to its owning agent, which signals the adapter's cancellation event and acknowledges a terminal `cancelled` result. If the agent disappears or cannot acknowledge, the existing lease expires before the scheduler releases the device. This is a best-effort protocol for adapters; untrusted adapters must still run inside a disposable OS-level sandbox.

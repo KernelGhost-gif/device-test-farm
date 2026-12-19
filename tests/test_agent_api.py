@@ -29,7 +29,7 @@ def test_full_controller_agent_result_and_artifact_path(running_controller, tmp_
     result = admin_client(ctx).request("GET", f"/v1/admin/jobs/{job['job_id']}")
     assert result["status"] == "passed"
     assert result["result"]["steps"][0]["output"] == "all good"
-    assert {a["name"] for a in result["artifacts"]} >= {"dtf.log", "dtf-results.json", "dtf-results.junit.xml", "check.txt"}
+    assert {a["name"] for a in result["artifacts"]} >= {"dtf.log", "dtf-results.json", "dtf-results.junit.xml", "output/check.txt"}
 
 
 def test_wrong_enrollment_secret_is_rejected(running_controller):
@@ -124,3 +124,66 @@ def test_agent_token_scopes_are_enforced(running_controller, tmp_path):
     agent.client.token = issue_token(ctx["signing"], agent.agent_id, "agent", 60, ["heartbeat"])
     with pytest.raises(DTFError, match="401"):
         agent.client.request("GET", "/v1/agents/next")
+
+
+def test_running_cancellation_is_delivered_by_fenced_heartbeat(running_controller, tmp_path):
+    ctx = running_controller
+    agent = DeviceAgent(ctx["url"], "cancel-heartbeat-agent", ctx["enroll"], simulate=True,
+                        sim_kinds=("linux",), workspace_root=str(tmp_path / "agent"))
+    agent.enroll()
+    job = admin_client(ctx).request("POST", "/v1/admin/jobs", {"spec": {
+        "name": "cancel-through-heartbeat", "selector": {"kind": "linux"},
+        "steps": [{"name": "long-enough", "adapter": "sim", "action": "sleep", "payload": 0.05}]}})
+    lease = agent.client.request("GET", "/v1/agents/next")
+    assert lease["job_id"] == job["job_id"]
+
+    cancelled = admin_client(ctx).request("POST", f"/v1/admin/jobs/{job['job_id']}/cancel", {})
+    assert cancelled["status"] == "running"
+    assert cancelled["cancel_requested"] is True
+
+    devices, inventory = agent.discover()
+    heartbeat = agent.client.request("POST", "/v1/agents/heartbeat", {
+        "devices": devices, "inventory": inventory,
+        "active_jobs": [{"job_id": job["job_id"], "lease_token": lease["lease_token"]}],
+    })
+    assert job["job_id"] in heartbeat["cancelled_jobs"]
+
+    result = agent.client.request("POST", f"/v1/agents/jobs/{job['job_id']}/result", {
+        "status": "cancelled", "device_id": lease["device"]["device_id"], "steps": [],
+    }, extra_headers={"X-DTF-Lease-Token": lease["lease_token"]})
+    assert result["status"] == "cancelled"
+
+
+def test_old_attempt_cannot_upload_artifacts_after_lease_retry(running_controller, tmp_path):
+    import sqlite3
+    ctx = running_controller
+    agent = DeviceAgent(ctx["url"], "artifact-fencing-agent", ctx["enroll"], simulate=True,
+                        sim_kinds=("linux",), workspace_root=str(tmp_path / "agent"))
+    agent.enroll()
+    job = admin_client(ctx).request("POST", "/v1/admin/jobs", {"spec": {
+        "name": "artifact-fence", "selector": {"kind": "linux"},
+        "max_attempts": 2, "steps": [{"adapter": "sim", "action": "pass"}]}})
+    first = agent.client.request("GET", "/v1/agents/next")
+    with sqlite3.connect(ctx["store"].path) as db:
+        db.execute("UPDATE jobs SET lease_expires_at=0 WHERE job_id=?", (job["job_id"],))
+    second = agent.client.request("GET", "/v1/agents/next")
+    assert second["attempt"] == 2
+    payload = b"stale"
+    with pytest.raises(DTFError, match="409"):
+        agent.client.request("PUT", f"/v1/agents/jobs/{job['job_id']}/artifacts/stale.txt",
+                             body=payload, content_type="application/octet-stream",
+                             extra_headers={"X-DTF-SHA256": hashlib.sha256(payload).hexdigest(),
+                                            "X-DTF-Lease-Token": first["lease_token"]})
+
+
+def test_dashboard_is_served_with_restrictive_headers(running_controller):
+    import urllib.request
+
+    with urllib.request.urlopen(running_controller["url"] + "/dashboard", timeout=5) as response:
+        body = response.read().decode("utf-8")
+        assert response.status == 200
+        assert response.headers.get_content_type() == "text/html"
+        assert response.headers["Cache-Control"] == "no-store"
+        assert "default-src 'none'" in response.headers["Content-Security-Policy"]
+        assert "Device Test Farm" in body
+        assert "localStorage" not in body

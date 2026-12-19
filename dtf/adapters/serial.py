@@ -49,14 +49,19 @@ class SerialAdapter:
                 output = bytearray()
                 deadline = time.monotonic() + timeout
                 expected = expect.encode("utf-8")
+                cancelled = False
                 while time.monotonic() < deadline and len(output) < context.max_output_bytes:
+                    if context.cancel_event is not None and context.cancel_event.is_set():
+                        cancelled = True
+                        break
                     chunk = connection.read(min(256, context.max_output_bytes - len(output)))
                     output.extend(chunk)
                     if expected and expected in output:
                         break
                 decoded = output.decode("utf-8", "replace")
                 ok = (expected in output) if expected else bool(output)
-                return {"status": "passed" if ok else "failed", "exit_code": 0 if ok else 1,
+                status = "cancelled" if cancelled else ("passed" if ok else "failed")
+                return {"status": status, "exit_code": None if cancelled else (0 if ok else 1),
                         "output": decoded, "duration_seconds": round(time.monotonic() - started, 3)}
         except Exception as exc:
             return {"status": "failed", "exit_code": 1, "output": f"serial error: {exc}",

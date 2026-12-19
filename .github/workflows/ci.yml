@@ -23,6 +23,8 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -e '.[test]'
-      - run: pytest -q
+      - run: python -m compileall -q dtf tests
+      - run: coverage run --source=dtf -m pytest -q
+      - run: coverage report
       - run: dtf doctor
-      - run: dtf demo --agents 2
+      - run: dtf demo --agents 3

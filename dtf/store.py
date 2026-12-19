@@ -1,9 +1,11 @@
 """Transactional SQLite persistence and fair, exclusive device leasing."""
 from __future__ import annotations
 
+import hashlib
 import json
 from contextlib import closing
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -58,6 +60,7 @@ class Store:
                 updated_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                 max_attempts INTEGER NOT NULL, agent_id TEXT, device_id TEXT,
                 lease_expires_at REAL, result_json TEXT, error TEXT,
+                cancel_requested INTEGER NOT NULL DEFAULT 0, lease_token_hash TEXT,
                 FOREIGN KEY(agent_id) REFERENCES agents(agent_id)
             );
             CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, priority DESC, created_at);
@@ -73,6 +76,11 @@ class Store:
                 actor TEXT NOT NULL, action TEXT NOT NULL, job_id TEXT, details_json TEXT NOT NULL
             );
             """)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+            if "cancel_requested" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
+            if "lease_token_hash" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN lease_token_hash TEXT")
 
     def _event(self, db: sqlite3.Connection, actor: str, action: str, job_id: str | None = None, details: Any = None) -> None:
         db.execute("INSERT INTO events(at,actor,action,job_id,details_json) VALUES(?,?,?,?,?)",
@@ -89,11 +97,18 @@ class Store:
             db.execute("INSERT INTO agents(agent_id,name,status,max_parallel,last_seen,created_at,inventory_json) VALUES(?,?,?,?,?,?,?) "
                        "ON CONFLICT(agent_id) DO UPDATE SET name=excluded.name,status='online',max_parallel=excluded.max_parallel,last_seen=excluded.last_seen,inventory_json=excluded.inventory_json",
                        (agent_id, name, "online", max(1, min(max_parallel, 32)), now, now, json.dumps(inventory)))
-            db.execute("DELETE FROM devices WHERE agent_id=?", (agent_id,))
+            current = {r[0] for r in db.execute("SELECT device_id FROM devices WHERE agent_id=?", (agent_id,)).fetchall()}
+            incoming = {d["device_id"] for d in devices}
+            db.execute("UPDATE devices SET online=0 WHERE agent_id=?", (agent_id,))
             for d in devices:
-                db.execute("INSERT INTO devices(device_id,agent_id,kind,labels_json,capabilities_json,metadata_json,online) VALUES(?,?,?,?,?,?,1)",
+                db.execute("INSERT INTO devices(device_id,agent_id,kind,labels_json,capabilities_json,metadata_json,online) VALUES(?,?,?,?,?,?,1) "
+                           "ON CONFLICT(device_id) DO UPDATE SET kind=excluded.kind,labels_json=excluded.labels_json,capabilities_json=excluded.capabilities_json,metadata_json=excluded.metadata_json,online=1",
                            (d["device_id"], agent_id, d["kind"], json.dumps(d.get("labels", {})),
                             json.dumps(d.get("capabilities", {})), json.dumps(d.get("metadata", {}))))
+            for device_id in current - incoming:
+                active = db.execute("SELECT 1 FROM jobs WHERE device_id=? AND status='running'", (device_id,)).fetchone()
+                if not active:
+                    db.execute("DELETE FROM devices WHERE device_id=? AND agent_id=?", (device_id, agent_id))
             self._event(db, agent_id, "agent.registered", details={"device_count": len(devices)})
             db.commit()
 
@@ -130,21 +145,27 @@ class Store:
         now = utc_now()
         job_id = str(uuid.uuid4())
         with self._lock, closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("INSERT INTO jobs(job_id,name,spec_json,status,priority,created_at,updated_at,max_attempts) VALUES(?,?,?,?,?,?,?,?)",
                        (job_id, spec["name"], json.dumps(spec), "queued", spec["priority"], now, now, spec["max_attempts"]))
             self._event(db, "admin", "job.queued", job_id, {"name": spec["name"]})
+            db.commit()
         return self.get_job(job_id)
 
     def _expire_leases(self, db: sqlite3.Connection) -> None:
         now = utc_now()
-        expired = db.execute("SELECT job_id,attempts,max_attempts FROM jobs WHERE status='running' AND lease_expires_at<?", (now,)).fetchall()
+        expired = db.execute("SELECT job_id,attempts,max_attempts,cancel_requested FROM jobs WHERE status='running' AND lease_expires_at<?", (now,)).fetchall()
         for row in expired:
-            if row["attempts"] < row["max_attempts"]:
-                db.execute("UPDATE jobs SET status='queued',agent_id=NULL,device_id=NULL,lease_expires_at=NULL,updated_at=?,error='lease expired; requeued' WHERE job_id=?",
+            if row["cancel_requested"]:
+                db.execute("UPDATE jobs SET status='cancelled',lease_expires_at=NULL,lease_token_hash=NULL,updated_at=?,error='lease expired while cancellation was pending' WHERE job_id=?",
+                           (now, row["job_id"]))
+                self._event(db, "scheduler", "job.cancelled_lease_expired", row["job_id"])
+            elif row["attempts"] < row["max_attempts"]:
+                db.execute("UPDATE jobs SET status='queued',agent_id=NULL,device_id=NULL,lease_expires_at=NULL,lease_token_hash=NULL,cancel_requested=0,updated_at=?,error='lease expired; requeued' WHERE job_id=?",
                            (now, row["job_id"]))
                 self._event(db, "scheduler", "job.lease_expired_requeued", row["job_id"])
             else:
-                db.execute("UPDATE jobs SET status='timed_out',lease_expires_at=NULL,updated_at=?,error='agent lease expired' WHERE job_id=?",
+                db.execute("UPDATE jobs SET status='timed_out',lease_expires_at=NULL,lease_token_hash=NULL,updated_at=?,error='agent lease expired' WHERE job_id=?",
                            (now, row["job_id"]))
                 self._event(db, "scheduler", "job.timed_out", row["job_id"])
 
@@ -189,8 +210,10 @@ class Store:
                 if chosen_agent["agent_id"] != agent_id:
                     continue
                 expires = now + self.lease_seconds
-                db.execute("UPDATE jobs SET status='running',agent_id=?,device_id=?,attempts=attempts+1,lease_expires_at=?,updated_at=? WHERE job_id=? AND status='queued'",
-                           (agent_id, chosen["device_id"], expires, now, job["job_id"]))
+                lease_token = secrets.token_urlsafe(32)
+                lease_token_hash = hashlib.sha256(lease_token.encode("utf-8")).hexdigest()
+                db.execute("UPDATE jobs SET status='running',agent_id=?,device_id=?,attempts=attempts+1,lease_expires_at=?,lease_token_hash=?,cancel_requested=0,updated_at=? WHERE job_id=? AND status='queued'",
+                           (agent_id, chosen["device_id"], expires, lease_token_hash, now, job["job_id"]))
                 db.execute("UPDATE devices SET last_assigned_at=? WHERE device_id=?", (now, chosen["device_id"]))
                 db.execute("UPDATE agents SET last_assigned_at=? WHERE agent_id=?", (now, agent_id))
                 self._event(db, agent_id, "job.leased", job["job_id"], {"device_id": chosen["device_id"], "attempt": job["attempts"] + 1})
@@ -200,32 +223,40 @@ class Store:
                     "labels": json.loads(chosen["labels_json"]),
                     "capabilities": json.loads(chosen["capabilities_json"]),
                     "metadata": json.loads(chosen["metadata_json"]),
-                }, "attempt": job["attempts"] + 1, "lease_expires_at": expires}
+                }, "attempt": job["attempts"] + 1, "lease_expires_at": expires, "lease_token": lease_token}
             db.commit()
         return None
 
-    def extend_lease(self, agent_id: str, job_id: str) -> None:
+    def extend_lease(self, agent_id: str, job_id: str, lease_token: str) -> None:
+        now = utc_now()
+        token_hash = hashlib.sha256(lease_token.encode("utf-8")).hexdigest()
         with self._lock, closing(self._connect()) as db:
-            result = db.execute("UPDATE jobs SET lease_expires_at=?,updated_at=? WHERE job_id=? AND agent_id=? AND status='running'",
-                                (utc_now() + self.lease_seconds, utc_now(), job_id, agent_id))
+            result = db.execute("UPDATE jobs SET lease_expires_at=?,updated_at=? WHERE job_id=? AND agent_id=? AND status='running' AND cancel_requested=0 AND lease_expires_at>? AND lease_token_hash=?",
+                                (now + self.lease_seconds, now, job_id, agent_id, now, token_hash))
             if result.rowcount != 1:
                 raise ConflictError("job lease is not owned by this agent")
 
-    def finish_job(self, agent_id: str, job_id: str, result: dict[str, Any]) -> dict[str, Any]:
+    def finish_job(self, agent_id: str, job_id: str, result: dict[str, Any], lease_token: str) -> dict[str, Any]:
         status = result.get("status")
         if status not in {"passed", "failed", "cancelled", "timed_out"}:
             raise ConflictError("invalid terminal job status")
         with self._lock, closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT status,agent_id,device_id FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            row = db.execute("SELECT status,agent_id,device_id,attempts,lease_expires_at,lease_token_hash,cancel_requested FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if not row:
                 raise NotFoundError("job not found")
-            if row["agent_id"] != agent_id or row["status"] != "running":
-                raise ConflictError("agent does not own an active lease for this job")
+            token_hash = hashlib.sha256(lease_token.encode("utf-8")).hexdigest()
+            if (row["agent_id"] != agent_id or row["status"] != "running"
+                    or row["lease_token_hash"] != token_hash or row["lease_expires_at"] is None
+                    or row["lease_expires_at"] <= utc_now()):
+                raise ConflictError("agent does not own the current, unexpired lease for this job")
             if result.get("device_id") != row["device_id"]:
                 raise ConflictError("result device_id does not match the leased device")
+            if row["cancel_requested"]:
+                status = "cancelled"
+                result = {**result, "status": "cancelled"}
             now = utc_now()
-            db.execute("UPDATE jobs SET status=?,result_json=?,updated_at=?,lease_expires_at=NULL,error=NULL WHERE job_id=?",
+            db.execute("UPDATE jobs SET status=?,result_json=?,updated_at=?,lease_expires_at=NULL,lease_token_hash=NULL,cancel_requested=0,error=NULL WHERE job_id=?",
                        (status, json.dumps(result), now, job_id))
             self._event(db, agent_id, f"job.{status}", job_id, {"device_id": result.get("device_id")})
             db.commit()
@@ -234,13 +265,18 @@ class Store:
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         with self._lock, closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            row = db.execute("SELECT status,cancel_requested FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if not row:
                 raise NotFoundError("job not found")
-            if row["status"] in {"queued", "running"}:
-                db.execute("UPDATE jobs SET status='cancelled',updated_at=?,lease_expires_at=NULL,error='cancelled by administrator' WHERE job_id=?",
+            if row["status"] == "queued":
+                db.execute("UPDATE jobs SET status='cancelled',updated_at=?,error='cancelled by administrator' WHERE job_id=?",
                            (utc_now(), job_id))
                 self._event(db, "admin", "job.cancelled", job_id)
+            elif row["status"] == "running" and not row["cancel_requested"]:
+                # Keep the lease until the agent stops the job and acknowledges cancellation.
+                db.execute("UPDATE jobs SET cancel_requested=1,updated_at=?,error='cancellation requested by administrator' WHERE job_id=?",
+                           (utc_now(), job_id))
+                self._event(db, "admin", "job.cancel_requested", job_id)
             db.commit()
         return self.get_job(job_id)
 
@@ -261,6 +297,7 @@ class Store:
         return {"job_id": row["job_id"], "name": row["name"], "status": row["status"],
                 "priority": row["priority"], "created_at": row["created_at"], "updated_at": row["updated_at"],
                 "attempts": row["attempts"], "max_attempts": row["max_attempts"], "agent_id": row["agent_id"],
+                "cancel_requested": bool(row["cancel_requested"]),
                 "device_id": row["device_id"], "lease_expires_at": row["lease_expires_at"],
                 "spec": json.loads(row["spec_json"]),
                 "result": json.loads(row["result_json"]) if row["result_json"] else None, "error": row["error"]}
@@ -279,26 +316,32 @@ class Store:
                  "max_parallel": r["max_parallel"], "last_seen": r["last_seen"],
                  "inventory": json.loads(r["inventory_json"])} for r in rows]
 
-    def add_artifact(self, agent_id: str, job_id: str, name: str, sha256: str, content: bytes) -> dict[str, Any]:
-        import hashlib
-        safe_name = name.replace("\\", "/").split("/")[-1]
-        if not safe_name or safe_name in {".", ".."} or len(safe_name) > 180:
+    def add_artifact(self, agent_id: str, job_id: str, name: str, sha256: str, content: bytes, lease_token: str) -> dict[str, Any]:
+        from pathlib import PurePosixPath
+        safe_name = name.replace("\\", "/")
+        artifact_path = PurePosixPath(safe_name)
+        if (not safe_name or artifact_path.is_absolute() or any(part in {"", ".", ".."} for part in artifact_path.parts)
+                or len(safe_name) > 240 or len(artifact_path.parts) > 8):
             raise ConflictError("invalid artifact name")
+        safe_name = artifact_path.as_posix()
         actual = hashlib.sha256(content).hexdigest()
         if actual != sha256:
             raise ConflictError("artifact SHA-256 does not match uploaded content")
         with self._lock, closing(self._connect()) as db:
-            row = db.execute("SELECT status,agent_id FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            row = db.execute("SELECT status,agent_id,lease_token_hash,lease_expires_at,cancel_requested FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if not row:
                 raise NotFoundError("job not found")
-            if row["agent_id"] != agent_id or row["status"] != "running":
-                raise ConflictError("agent does not own this job")
+            token_hash = hashlib.sha256(lease_token.encode("utf-8")).hexdigest()
+            if (row["agent_id"] != agent_id or row["status"] != "running" or row["lease_token_hash"] != token_hash
+                    or row["lease_expires_at"] is None or row["lease_expires_at"] <= utc_now() or row["cancel_requested"]):
+                raise ConflictError("agent does not own the current, active lease for this job")
             if db.execute("SELECT 1 FROM artifacts WHERE job_id=? AND name=?", (job_id, safe_name)).fetchone():
                 raise ConflictError("artifact name already exists for this job")
             artifact_id = str(uuid.uuid4())
-            file_name = f"{job_id}-{artifact_id}-{safe_name}"
+            file_name = f"{job_id}-{artifact_id}-{artifact_path.name}"
             path = self.artifact_dir / file_name
-            path.write_bytes(content)
+            with path.open("xb") as artifact_file:
+                artifact_file.write(content)
             db.execute("INSERT INTO artifacts(artifact_id,job_id,name,sha256,size,stored_path,created_at) VALUES(?,?,?,?,?,?,?)",
                        (artifact_id, job_id, safe_name, sha256, len(content), str(path), utc_now()))
             self._event(db, agent_id, "artifact.uploaded", job_id, {"name": safe_name, "sha256": sha256, "size": len(content)})

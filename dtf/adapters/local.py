@@ -4,6 +4,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -104,16 +105,33 @@ class LocalAdapter:
 
     def execute(self, step: dict[str, Any], device: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         argv = step.get("argv")
-        if step.get("action") == "reboot":
+        authorized_reboot = step.get("action") == "reboot"
+        if authorized_reboot:
             if not step.get("destructive") or not context.allow_destructive or device.get("device_id") not in (context.destructive_devices or set()) or "reboot" not in (context.destructive_actions or set()):
                 raise PolicyError("reboot requires destructive: true and exact local device/action authorization")
             argv = ["systemctl", "reboot"]
         if not argv:
             raise PolicyError("local adapter requires an argv array or an authorized structured action")
-        command = Path(argv[0]).name
+        command = str(argv[0])
+        if command != Path(command).name or command in {"sudo", "su", "doas", "mkfs", "fdisk", "sfdisk", "parted", "dd", "flashrom", "avrdude", "dfu-util", "fastboot", "fwupdmgr", "shutdown", "poweroff", "halt", "reboot", "mount", "umount", "chroot", "modprobe", "insmod", "rmmod", "iptables", "nft", "useradd", "userdel", "passwd"}:
+            raise PolicyError("executable path aliases and privileged/destructive commands are blocked")
+        blocked_executables = {"sudo", "su", "doas", "pkexec", "mkfs", "fdisk", "sfdisk", "parted", "dd",
+                               "flashrom", "avrdude", "dfu-util", "fastboot", "fwupdmgr", "shutdown", "poweroff",
+                               "halt", "reboot", "mount", "umount", "chroot", "modprobe", "insmod", "rmmod",
+                               "iptables", "nft", "useradd", "userdel", "passwd", "busybox", "toybox", "systemd-run",
+                               "adb", "env", "xargs"}
+        if command in blocked_executables:
+            raise PolicyError("privileged and device-control executables are blocked in the generic local adapter")
+        destructive_subcommands = {
+            "systemctl": {"reboot", "poweroff", "halt", "suspend", "hibernate", "kexec", "rescue", "emergency", "start", "stop", "restart", "enable", "disable", "mask", "unmask"},
+            "service": {"start", "stop", "restart", "reload"},
+            "initctl": {"start", "stop", "restart"},
+        }
+        if not authorized_reboot and command in destructive_subcommands and any(str(arg).lower() in destructive_subcommands[command] for arg in argv[1:4]):
+            raise PolicyError("system-changing service/power operations require an explicitly authorized structured action")
         if command not in context.allow_commands:
             raise PolicyError(f"executable {command!r} is not in the agent's local allowlist")
-        executable = shutil.which(argv[0])
+        executable = shutil.which(command)
         if not executable:
             raise FileNotFoundError(f"executable not found: {argv[0]}")
         cwd = (context.workspace / step.get("cwd", ".")).resolve()
@@ -131,18 +149,30 @@ class LocalAdapter:
         with tempfile.TemporaryFile() as output_file:
             process = subprocess.Popen(
                 [executable, *argv[1:]], cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
-                stdout=output_file, stderr=subprocess.STDOUT, shell=False,
+                stdout=output_file, stderr=subprocess.STDOUT, shell=False, start_new_session=(os.name == "posix"),
                 preexec_fn=self._limits(step["timeout"], context.memory_mb),
             )
             deadline = started + step["timeout"]
             terminal = None
             while process.poll() is None:
                 if context.cancel_event is not None and context.cancel_event.is_set():
-                    process.kill()
+                    try:
+                        if os.name == "posix":
+                            os.killpg(process.pid, signal.SIGKILL)
+                        else:
+                            process.kill()
+                    except ProcessLookupError:
+                        pass
                     terminal = "cancelled"
                     break
                 if time.monotonic() >= deadline:
-                    process.kill()
+                    try:
+                        if os.name == "posix":
+                            os.killpg(process.pid, signal.SIGKILL)
+                        else:
+                            process.kill()
+                    except ProcessLookupError:
+                        pass
                     terminal = "timed_out"
                     break
                 time.sleep(0.05)

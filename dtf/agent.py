@@ -84,7 +84,7 @@ class DeviceAgent:
         self.workspace_root = Path(workspace_root or Path.home() / ".cache" / "dtf" / "jobs").expanduser()
         self.workspace_root.mkdir(parents=True, exist_ok=True)
         self.allow_commands = allow_commands or set()
-        self.allow_adb_commands = allow_adb_commands or {"getprop", "pm", "am", "dumpsys"}
+        self.allow_adb_commands = allow_adb_commands or {"getprop", "pm", "dumpsys"}
         self.allowed_env = allowed_env or set()
         self.allowed_serial_ports = allowed_serial_ports or set()
         self.allow_adb_install = allow_adb_install
@@ -122,6 +122,7 @@ class DeviceAgent:
             self.adapters[adapter_name] = adapter
         self._stop = threading.Event()
         self._active_jobs: dict[str, threading.Event] = {}
+        self._active_tokens: dict[str, str] = {}
         self._active_lock = threading.RLock()
 
     def discover(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -172,9 +173,10 @@ class DeviceAgent:
             try:
                 devices, inventory = self.discover()
                 with self._active_lock:
-                    active_jobs = list(self._active_jobs)
+                    active_jobs = [{"job_id": job_id, "lease_token": self._active_tokens[job_id]}
+                                   for job_id in self._active_jobs if job_id in self._active_tokens]
                 response = self.client.request("POST", "/v1/agents/heartbeat", {
-                    "devices": devices, "inventory": inventory, "active_job_ids": active_jobs,
+                    "devices": devices, "inventory": inventory, "active_jobs": active_jobs,
                 })
                 for job_id in response.get("cancelled_jobs", []):
                     with self._active_lock:
@@ -194,30 +196,35 @@ class DeviceAgent:
             return False
         job_id = lease["job_id"]
         cancel_event = threading.Event()
+        lease_token = lease.get("lease_token")
+        if not isinstance(lease_token, str) or len(lease_token) < 32:
+            raise DTFError("controller returned a lease without a valid fencing token")
         with self._active_lock:
             self._active_jobs[job_id] = cancel_event
+            self._active_tokens[job_id] = lease_token
+        lease_headers = {"X-DTF-Lease-Token": lease_token}
         try:
             result = self.execute_job(lease, cancel_event)
-            artifacts = self._collect_artifacts(lease)
+            artifacts = [] if result["status"] == "cancelled" else self._collect_artifacts(lease)
             for artifact in artifacts:
-                self.client.request("PUT", f"/v1/agents/jobs/{job_id}/artifacts/{urllib.parse.quote(artifact['name'])}",
+                self.client.request("PUT", f"/v1/agents/jobs/{job_id}/artifacts/{urllib.parse.quote(artifact['name'], safe='')}",
                                     body=artifact["content"], content_type="application/octet-stream",
-                                    extra_headers={"X-DTF-SHA256": artifact["sha256"]})
+                                    extra_headers={"X-DTF-SHA256": artifact["sha256"], **lease_headers})
             result["artifact_count"] = len(artifacts)
-            if result["status"] != "cancelled":
-                self.client.request("POST", f"/v1/agents/jobs/{job_id}/result", result)
+            self.client.request("POST", f"/v1/agents/jobs/{job_id}/result", result, extra_headers=lease_headers)
         except Exception as exc:
             try:
                 self.client.request("POST", f"/v1/agents/jobs/{job_id}/result", {
                     "status": "cancelled" if cancel_event.is_set() else "failed",
-                    "device_id": lease["device"]["device_id"], "error": str(exc), "steps": [],
-                })
+                    "device_id": lease["device"]["device_id"], "error": str(exc)[:4000], "steps": [],
+                }, extra_headers=lease_headers)
             except Exception:
                 pass
             raise
         finally:
             with self._active_lock:
                 self._active_jobs.pop(job_id, None)
+                self._active_tokens.pop(job_id, None)
         return True
 
     def execute_job(self, lease: dict[str, Any], cancel_event: threading.Event | None = None) -> dict[str, Any]:
@@ -231,6 +238,8 @@ class DeviceAgent:
                                    allow_adb_install=self.allow_adb_install,
                                    allow_destructive=self.allow_destructive, destructive_devices=self.destructive_devices,
                                    destructive_actions=self.destructive_actions, cancel_event=cancel_event)
+        # Keep aggregate step output below the controller's bounded JSON request limit.
+        context.max_output_bytes = min(context.max_output_bytes, 4096)
         step_results: list[dict[str, Any]] = []
         log_lines: list[str] = []
         final_status = "passed"
@@ -247,7 +256,8 @@ class DeviceAgent:
                 try:
                     outcome = self.adapters[adapter_name].execute(step, device, context)
                 except Exception as exc:
-                    outcome = {"status": "failed", "output": f"{type(exc).__name__}: {exc}", "exit_code": 1}
+                    outcome = {"status": "cancelled" if cancel_event is not None and cancel_event.is_set() else "failed",
+                               "output": f"{type(exc).__name__}: {exc}"[:4096], "exit_code": 1}
             record = {"name": step["name"], "adapter": adapter_name, "started_at": started, **outcome}
             step_results.append(record)
             log_lines.append(f"[{step['name']}] {outcome.get('status')}: {outcome.get('output', '')}")
@@ -282,11 +292,15 @@ class DeviceAgent:
         job_dir = self.workspace_root / lease["job_id"]
         patterns = ["dtf.log", "dtf-results.json", "dtf-results.junit.xml", *lease["spec"].get("artifacts", [])]
         files: dict[str, Path] = {}
+        root = job_dir.resolve()
         for pattern in patterns:
             for candidate in glob.glob(str(job_dir / pattern), recursive=True):
-                path = Path(candidate).resolve()
-                if job_dir.resolve() in path.parents and path.is_file():
-                    files[path.name] = path
+                source = Path(candidate)
+                if source.is_symlink():
+                    continue
+                path = source.resolve()
+                if root in path.parents and path.is_file():
+                    files[path.relative_to(root).as_posix()] = path
         results = []
         for name, path in sorted(files.items()):
             content = path.read_bytes()

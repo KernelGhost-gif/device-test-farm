@@ -6,7 +6,7 @@ The repository is intentionally dependency-light. The controller and agent use P
 
 ## Status
 
-The initial implementation provides a working controller-to-agent path, SQLite scheduling with exclusive device leases, short-lived agent credentials, structured allowlisted process execution, inventory discovery, artifact verification, JUnit/JSON/log output, cancellation checks, and a multi-agent simulation. Hardware-specific workflows remain adapter- and locally-policy-dependent. Firmware flashing is deliberately not exposed by the built-in adapters.
+Version 0.2.0 provides a working controller-to-agent path, SQLite scheduling with exclusive device leases, short-lived agent credentials, structured allowlisted process execution, inventory discovery, artifact verification, JUnit/JSON/log output, cancellation checks, and a multi-agent simulation. Hardware-specific workflows remain adapter- and locally-policy-dependent. Firmware flashing is deliberately not exposed by the built-in adapters.
 
 ## Quick start
 
@@ -52,6 +52,10 @@ dtf audit
 
 The `examples/local-python-test.yaml` job assumes the agent is allowed to run both `python3` and `pytest`. The example uses argument arrays and never invokes a command shell.
 
+## Dashboard
+
+Start the controller and open `http://127.0.0.1:8765/dashboard` in a browser. Enter the administrator token to view job states, registered agents and device inventory. The page is served by the controller, uses same-origin authenticated API requests, does not persist the token, and sends restrictive content-security and no-store headers. For a remote controller, use the TLS/mTLS deployment described below.
+
 ## Complete simulated demonstration
 
 The demo starts one temporary controller and multiple independent simulated agents, enrolls them, submits Linux/Android/QEMU jobs, runs them through the same HTTP lease and result paths as real agents, uploads test artifacts and prints the summary. No hardware, external service, or persistent configuration is required:
@@ -73,7 +77,7 @@ You can also run the tests with `pytest -q`.
 - `dtf results JOB_ID` — structured result, step data and artifact metadata.
 - `dtf report` — fleet/job status summary.
 - `dtf audit` — recent controller audit events.
-- `dtf cancel JOB_ID` — cancel a queued or running job.
+- `dtf cancel JOB_ID` — cancel a queued job immediately or request cancellation of a running job. A running device stays leased until its agent stops and acknowledges cancellation (or the lease expires).
 - `dtf doctor` — local capability check; `dtf doctor --url URL` also checks controller health.
 
 Administrator commands use `DTF_ADMIN_TOKEN` or `--token`. First-time agents use `DTF_ENROLLMENT_TOKEN` or `--enroll-token`; subsequent starts read the local token file. `DTF_SIGNING_KEY` should be stable across controller restarts so existing agent tokens remain verifiable.
@@ -105,7 +109,7 @@ max_attempts: 2
 priority: 5
 ```
 
-Supported selector fields are `kind`, `labels`, `arch`, `os`, `device_ids`, and `capabilities`. Each step uses an `argv` array or a built-in structured adapter action. Use the `git` adapter to stage trusted source at an exact pinned commit before running build/test commands. `shell`, shell strings, absolute working directories and path traversal are rejected. Step timeouts and argument counts are bounded. Artifacts must be relative to the job workspace.
+Supported selector fields are `kind`, `labels`, `arch`, `os`, `device_ids`, and `capabilities`. Each step uses an `argv` array or a built-in structured adapter action. Use the `git` adapter to stage trusted source at an exact pinned commit before running build/test commands. `shell`, shell strings, absolute working directories and path traversal are rejected. Step timeouts and argument counts are bounded. Artifacts must be relative to the job workspace. Relative subdirectories are preserved and symlinked files are excluded.
 
 Built-in step adapters:
 
@@ -116,7 +120,7 @@ Built-in step adapters:
 - `git`: checkout of an exact 40/64-character commit from an exact locally allowlisted credential-free HTTPS URL; checkout disables hooks, system/global Git config and LFS smudging.
 - `sim`: `pass`, `fail`, bounded `sleep`, and `write_artifact` demonstration actions.
 
-A job selector chooses a device, not an arbitrary host. The assigned device is held by an exclusive lease until completion, cancellation, or lease expiry. Jobs are considered by priority and FIFO creation time. On one agent, currently idle devices are selected by oldest last-assignment time to avoid repeatedly favoring the same device. Expired leases are retried up to `max_attempts` and then become `timed_out`.
+A job selector chooses a device, not an arbitrary host. The assigned device is held by an exclusive lease until completion, acknowledged cancellation, or lease expiry. Every lease has a random fencing token; stale attempts cannot renew, finish, or upload artifacts after a retry takes ownership. Jobs are considered by priority and FIFO creation time. On one agent, currently idle devices are selected by oldest last-assignment time to avoid repeatedly favoring the same device. Expired leases are retried up to `max_attempts` and then become `timed_out`.
 
 ## Deployment and networking
 
@@ -129,7 +133,7 @@ dtf server --host 0.0.0.0 --port 8765 \
 
 Agents need matching client cert/key/CA files. Set `--agent-id` to the client certificate's `commonName`; the controller checks it against the enrolled token identity. Administrator CLI commands also accept the three `--tls-*` flags. Place the controller behind a restrictive firewall, use separate certificates per agent, rotate the enrollment secret after onboarding, and protect token files and database/artifact directories with filesystem permissions.
 
-The server exposes authenticated JSON APIs below `/v1/admin` and `/v1/agents`; `/healthz` is the only unauthenticated endpoint. Agent credentials are HMAC-signed, scoped to the agent role, and expire after 15 minutes. Agents renew them over the authenticated connection. Enrollment secrets are never stored in the database. Administrator credentials are independent from agent credentials.
+The server exposes authenticated JSON APIs below `/v1/admin` and `/v1/agents`; `/healthz` is the only unauthenticated endpoint. Agent credentials are HMAC-signed, scoped to the agent role, and expire after 15 minutes. Each job lease carries an independent random fencing token; only its hash is stored by the controller and it is required for renewals, results and artifact uploads. Agents renew them over the authenticated connection. Enrollment secrets are never stored in the database. Administrator credentials are independent from agent credentials.
 
 ## Trust boundaries and security model
 
@@ -137,10 +141,10 @@ This is a remote execution platform. Treat job authors, controller operators, ag
 
 - **No remote shell endpoint exists.** Job steps are JSON argument arrays or narrowly structured adapter actions. The process launcher always uses `shell=False`.
 - **Agent-side executable policy is authoritative.** Local/QEMU commands must match `--allow-command` on that agent. ADB remote command names must match `--allow-adb-command`; state-changing package commands and privilege escalation are blocked. Serial endpoints must be named using `--allow-serial-port`.
-- **Execution runs as the agent OS account.** The launcher sets a per-job workspace, minimal environment, timeout, CPU/address-space/file-size/open-file limits on POSIX, captures bounded output and kills timed-out/cancelled direct child processes. These limits are not a full OS sandbox: a process still has the filesystem and network permissions of the agent account, and subprocess descendants may need stronger OS containment.
+- **Execution runs as the agent OS account.** The launcher sets a per-job workspace, minimal environment, timeout, CPU/address-space/file-size/open-file limits on POSIX, captures bounded output and kills the local process group on timeout/cancellation. These limits are not a full OS sandbox: a process still has the filesystem and network permissions of the agent account, and subprocess descendants may need stronger OS containment.
 - **Run agents as dedicated unprivileged accounts** with no access to secrets, host credentials, production networks or unrelated workspaces. For mutually untrusted job authors, place agents inside disposable VMs/containers with read-only base filesystems, no host mounts, restricted network egress, seccomp/AppArmor/SELinux and cgroup limits. Do not run agents as root.
 - **Destructive operations fail closed.** No firmware-flashing adapter or arbitrary fastboot/flash utility is included. Linux and Android reboot actions require `destructive: true` in the job plus all three local agent settings: `--allow-destructive`, an exact `--destructive-device DEVICE_ID`, and `--destructive-action reboot`. A future firmware adapter must implement the same local authorization check and require an exact device-specific flashing allowlist; it must not accept an unrestricted command string.
-- **Artifacts are integrity checked.** Every upload includes SHA-256; the controller recomputes and verifies it before storing the artifact. Upload size is bounded and artifact names are reduced to safe basenames.
+- **Artifacts are integrity checked.** Every upload includes SHA-256; the controller recomputes and verifies it before storing the artifact. Upload size is bounded, artifact paths are relative and traversal-safe, and storage filenames are generated independently of the uploaded path.
 - **Audit events** record enrollment, job queue/lease/result/cancellation and artifact receipt. Keep the SQLite database and artifact directory on persistent storage and back them up together.
 
 The default command allowlist is empty. Adding an interpreter (for example Python) effectively trusts the submitted Python code. Git checkout also requires the exact repository URL to be locally allowlisted with `--allow-git-repository` and `git` in `--allow-command`. For shared farms, accept job specs only from trusted CI identities and execute jobs in an OS-level disposable sandbox. Do not mistake an allowlist or subprocess resource limits for a container boundary.

@@ -36,3 +36,10 @@ my-board = "my_board_dtf:BoardAdapter"
 ```
 
 The entry point may resolve to an adapter instance or a no-argument class. Built-in adapter names cannot be overridden.
+
+
+## Adapter safety requirements
+
+Adapters receive a per-job `ExecutionContext`, including the cancellation event, job workspace, resource limits and local allowlists. An adapter must check cancellation during long-running operations, return a `cancelled` outcome when appropriate, bound output, and never execute a shell command string. A plugin adapter is trusted code: entry-point plugins run in the agent process and are not sandboxed by the plugin API.
+
+Use the generic local adapter only for allowlisted, non-privileged executables. Device-control tools such as ADB are reserved for their device-scoped adapter. Structured reboot operations require job-level `destructive: true` plus exact local device and action allowlists. No firmware flashing implementation is provided.

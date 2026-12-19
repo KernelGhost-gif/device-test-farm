@@ -34,3 +34,12 @@ def test_selector_matches_device_metadata():
               "capabilities": {"arch": "x86_64", "os": "ubuntu", "features": ["simulation"], "toolchains": ["python3"]}}
     assert device_matches({"kind": "linux", "labels": {"rack": "a"}, "arch": "x86_64", "capabilities": ["simulation"]}, device)
     assert not device_matches({"kind": "android"}, device)
+
+
+
+def test_job_spec_rejects_executable_path_aliases():
+    from dtf.errors import ValidationError
+    from dtf.models import parse_job_spec
+
+    with pytest.raises(ValidationError, match="executable name"):
+        parse_job_spec({"name": "path-alias", "steps": [{"argv": ["/usr/bin/python3", "--version"]}]})

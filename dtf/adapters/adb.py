@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import os
+import re
 import shutil
+import signal
 import subprocess
+import tempfile
 import time
 from typing import Any
 
@@ -49,7 +53,6 @@ class AdbAdapter:
         return found
 
     def execute(self, step: dict[str, Any], device: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        import os
         adb = shutil.which("adb")
         if not adb:
             raise FileNotFoundError("adb is not installed")
@@ -59,7 +62,7 @@ class AdbAdapter:
         action = step.get("action")
         if action == "getprop":
             prop = step.get("payload", "ro.product.model")
-            if not isinstance(prop, str) or len(prop) > 120:
+            if not isinstance(prop, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", prop):
                 raise PolicyError("invalid Android property name")
             args = [adb, "-s", serial, "shell", "getprop", prop]
         elif action == "shell":
@@ -72,8 +75,8 @@ class AdbAdapter:
                 raise PolicyError("nested command interpreters are blocked")
             if argv[0] == "pm" and (len(argv) < 2 or argv[1] not in {"list", "path", "dump", "has-feature", "get-install-location"}):
                 raise PolicyError("only read-only Android package-manager commands are allowed")
-            if any(any(char in str(arg) for char in ";&|$><`\"'(){}") for arg in argv):
-                raise PolicyError("Android shell arguments cannot contain shell metacharacters")
+            if any(any(char in str(arg) for char in ";&|$><`\\\"'(){}") or any(ord(ch) < 32 for ch in str(arg)) for arg in argv):
+                raise PolicyError("Android shell arguments cannot contain shell metacharacters or control characters")
             args = [adb, "-s", serial, "shell", *argv]
         elif action == "reboot":
             if not step.get("destructive") or not context.allow_destructive or device.get("device_id") not in (context.destructive_devices or set()) or "reboot" not in (context.destructive_actions or set()):
@@ -89,12 +92,35 @@ class AdbAdapter:
         else:
             raise PolicyError("ADB action must be getprop, shell, or install")
         started = time.monotonic()
+        terminal = None
         try:
-            result = subprocess.run(args, cwd=context.workspace, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, timeout=step["timeout"], check=False, shell=False,
-                                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(context.workspace)})
-            output = result.stdout[:context.max_output_bytes].decode("utf-8", "replace")
-            return {"status": "passed" if result.returncode in step["allow_exit_codes"] else "failed", "exit_code": result.returncode,
-                    "output": output, "duration_seconds": round(time.monotonic() - started, 3)}
+            with tempfile.TemporaryFile() as output_file:
+                process = subprocess.Popen(args, cwd=context.workspace, stdin=subprocess.DEVNULL, stdout=output_file,
+                                           stderr=subprocess.STDOUT, shell=False, start_new_session=(os.name == "posix"),
+                                           env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(context.workspace)})
+                deadline = started + step["timeout"]
+                while process.poll() is None:
+                    if context.cancel_event is not None and context.cancel_event.is_set():
+                        terminal = "cancelled"
+                    elif time.monotonic() >= deadline:
+                        terminal = "timed_out"
+                    if terminal:
+                        try:
+                            if os.name == "posix":
+                                os.killpg(process.pid, signal.SIGKILL)
+                            else:
+                                process.kill()
+                        except ProcessLookupError:
+                            pass
+                        break
+                    time.sleep(0.05)
+                process.wait(timeout=2)
+                output_file.seek(0, os.SEEK_END)
+                total = output_file.tell()
+                output_file.seek(0)
+                output = output_file.read(context.max_output_bytes).decode("utf-8", "replace")
+            status = terminal or ("passed" if process.returncode in step["allow_exit_codes"] else "failed")
+            return {"status": status, "exit_code": process.returncode, "output": output,
+                    "duration_seconds": round(time.monotonic() - started, 3), "output_truncated": total > context.max_output_bytes}
         except subprocess.TimeoutExpired:
             return {"status": "timed_out", "exit_code": None, "output": "ADB operation timed out", "duration_seconds": round(time.monotonic() - started, 3)}

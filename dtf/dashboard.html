@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Device Test Farm</title>
+<style>
+:root{font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#e6edf3;background:#0d1117;font-synthesis:none}
+*{box-sizing:border-box}
+body{margin:0}
+header{padding:28px max(20px,calc((100% - 1180px)/2));border-bottom:1px solid #30363d;background:#161b22}
+h1{margin:0;font-size:24px;letter-spacing:-.03em}
+header p{color:#8b949e;margin:7px 0 0}
+main{max-width:1180px;margin:24px auto;padding:0 20px 40px}
+.toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:22px}
+input{background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:7px;padding:10px 12px;min-width:280px;flex:1}
+button{background:#238636;color:white;border:1px solid #2ea043;border-radius:7px;padding:9px 13px;font:inherit;cursor:pointer}
+button.secondary{background:#21262d;border-color:#30363d;color:#e6edf3}
+button:disabled{opacity:.5;cursor:wait}
+.notice{color:#8b949e;font-size:13px;margin:8px 0 18px}
+.error{color:#ff7b72}
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:18px 0 24px}
+.card,section{background:#161b22;border:1px solid #30363d;border-radius:10px}
+.card{padding:16px}
+.card span{display:block;color:#8b949e;font-size:12px}
+.card strong{display:block;font-size:26px;margin-top:8px;font-variant-numeric:tabular-nums}
+section{padding:16px;margin:16px 0}
+h2{font-size:16px;margin:0 0 14px}
+.scroller{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}
+th,td{text-align:left;padding:10px 9px;border-bottom:1px solid #30363d}
+th{color:#8b949e;font-weight:600}
+tr:last-child td{border-bottom:0}
+.status{display:inline-block;padding:3px 7px;border-radius:99px;background:#21262d;color:#c9d1d9;font-size:11px}
+.status.passed,.status.online{background:#12301f;color:#3fb950}
+.status.failed,.status.timed_out,.status.offline{background:#3a171b;color:#ff7b72}
+.status.running{background:#2b230f;color:#d29922}
+.empty{color:#8b949e;text-align:center;padding:18px}
+.small{color:#8b949e;font-size:12px}
+@media(max-width:760px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}main{padding-left:12px;padding-right:12px}header{padding:22px 16px}}
+</style>
+</head>
+<body>
+<header><h1>Device Test Farm</h1><p>Self-hosted hardware test orchestration</p></header>
+<main>
+  <div class="toolbar">
+    <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Administrator token" aria-label="Administrator token">
+    <button id="connect">Connect</button>
+    <button id="refresh" class="secondary" disabled>Refresh</button>
+  </div>
+  <p id="message" class="notice">Enter an administrator token to load the fleet. The token stays in this page's memory and is not saved.</p>
+  <div class="cards">
+    <div class="card"><span>Registered agents</span><strong id="agent-count">—</strong></div>
+    <div class="card"><span>Online devices</span><strong id="device-count">—</strong></div>
+    <div class="card"><span>Queued jobs</span><strong id="queued-count">—</strong></div>
+    <div class="card"><span>Running jobs</span><strong id="running-count">—</strong></div>
+  </div>
+  <section><h2>Jobs</h2><div class="scroller"><table><thead><tr><th>Name</th><th>Status</th><th>Attempt</th><th>Agent</th><th>Device</th><th>Action</th></tr></thead><tbody id="jobs"><tr><td class="empty" colspan="6">Not connected</td></tr></tbody></table></div></section>
+  <section><h2>Devices</h2><div class="scroller"><table><thead><tr><th>Device</th><th>Kind</th><th>Agent</th><th>Architecture</th><th>OS</th><th>State</th></tr></thead><tbody id="devices"><tr><td class="empty" colspan="6">Not connected</td></tr></tbody></table></div></section>
+  <p class="small">This dashboard is a same-origin client for the authenticated administrator API. Do not paste administrator tokens into an untrusted browser or proxy.</p>
+</main>
+<script>
+(() => {
+  "use strict";
+  let adminToken = "";
+  const el = id => document.getElementById(id);
+  const message = (text, isError=false) => {
+    el("message").textContent = text;
+    el("message").className = isError ? "notice error" : "notice";
+  };
+  async function api(path, method="GET", body=null) {
+    const headers = {"Authorization": "Bearer " + adminToken, "Accept": "application/json"};
+    const options = {method, headers, cache: "no-store"};
+    if (body !== null) { headers["Content-Type"] = "application/json"; options.body = JSON.stringify(body); }
+    const response = await fetch(path, options);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || ("HTTP " + response.status));
+    return data;
+  }
+  function cell(row, value) {
+    const td = document.createElement("td");
+    td.textContent = value === null || value === undefined || value === "" ? "—" : String(value);
+    row.appendChild(td);
+    return td;
+  }
+  function badge(row, value) {
+    const td = document.createElement("td");
+    const span = document.createElement("span");
+    span.className = "status " + String(value || "").replace(/[^a-z_]/g, "");
+    span.textContent = value || "unknown";
+    td.appendChild(span); row.appendChild(td);
+  }
+  function emptyRow(target, count, label) {
+    if (count) return;
+    const tr = document.createElement("tr"), td = document.createElement("td");
+    td.colSpan = 6; td.className = "empty"; td.textContent = label;
+    tr.appendChild(td); target.appendChild(tr);
+  }
+  function renderJobs(jobs) {
+    const target = el("jobs"); target.replaceChildren();
+    for (const job of jobs) {
+      const tr = document.createElement("tr");
+      cell(tr, job.name); badge(tr, job.status); cell(tr, job.attempts + "/" + job.max_attempts);
+      cell(tr, job.agent_id); cell(tr, job.device_id);
+      const td = document.createElement("td");
+      if (job.status === "queued" || job.status === "running") {
+        const button = document.createElement("button");
+        button.className = "secondary"; button.textContent = job.status === "running" ? "Request cancel" : "Cancel";
+        button.addEventListener("click", async () => {
+          button.disabled = true;
+          try { await api("/v1/admin/jobs/" + encodeURIComponent(job.job_id) + "/cancel", "POST", {}); await refresh(); }
+          catch (error) { message(error.message, true); button.disabled = false; }
+        });
+        td.appendChild(button);
+      } else td.textContent = "—";
+      tr.appendChild(td); target.appendChild(tr);
+    }
+    emptyRow(target, jobs.length, "No jobs have been submitted");
+  }
+  function renderDevices(devices) {
+    const target = el("devices"); target.replaceChildren();
+    for (const device of devices) {
+      const tr = document.createElement("tr");
+      cell(tr, device.device_id); cell(tr, device.kind); cell(tr, device.agent_name);
+      cell(tr, device.capabilities && device.capabilities.arch);
+      cell(tr, device.capabilities && (device.capabilities.os + (device.capabilities.os_version ? " " + device.capabilities.os_version : "")));
+      badge(tr, device.online ? "online" : "offline");
+      target.appendChild(tr);
+    }
+    emptyRow(target, devices.length, "No devices are registered");
+  }
+  async function refresh() {
+    const [report, jobs, inventory] = await Promise.all([
+      api("/v1/admin/report"), api("/v1/admin/jobs"), api("/v1/admin/inventory")
+    ]);
+    const agents = inventory.agents || [], devices = inventory.devices || [], counts = report.jobs || {};
+    el("agent-count").textContent = agents.length;
+    el("device-count").textContent = devices.filter(d => d.online).length;
+    el("queued-count").textContent = counts.queued || 0;
+    el("running-count").textContent = counts.running || 0;
+    renderJobs(jobs); renderDevices(devices);
+    message("Updated " + new Date().toLocaleTimeString() + " · refresh again to reload fleet state");
+  }
+  el("connect").addEventListener("click", async () => {
+    adminToken = el("token").value.trim();
+    if (!adminToken) { message("Administrator token is required", true); return; }
+    try { await refresh(); el("refresh").disabled = false; el("token").disabled = true; el("connect").disabled = true; }
+    catch (error) { adminToken = ""; message(error.message, true); }
+  });
+  el("refresh").addEventListener("click", async () => {
+    try { await refresh(); } catch (error) { message(error.message, true); }
+  });
+})();
+</script>
+</body>
+</html>

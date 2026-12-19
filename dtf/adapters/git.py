@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -28,16 +29,28 @@ class GitAdapter:
         remaining = max(1, deadline - time.monotonic())
         with tempfile.TemporaryFile() as output_file:
             process = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
-                                       stdout=output_file, stderr=subprocess.STDOUT, shell=False,
+                                       stdout=output_file, stderr=subprocess.STDOUT, shell=False, start_new_session=(os.name == "posix"),
                                        preexec_fn=LocalAdapter._limits(remaining, context.memory_mb))
             terminal = None
             while process.poll() is None:
                 if context.cancel_event is not None and context.cancel_event.is_set():
-                    process.kill()
+                    try:
+                        if os.name == "posix":
+                            os.killpg(process.pid, signal.SIGKILL)
+                        else:
+                            process.kill()
+                    except ProcessLookupError:
+                        pass
                     terminal = "cancelled"
                     break
                 if time.monotonic() >= deadline:
-                    process.kill()
+                    try:
+                        if os.name == "posix":
+                            os.killpg(process.pid, signal.SIGKILL)
+                        else:
+                            process.kill()
+                    except ProcessLookupError:
+                        pass
                     terminal = "timed_out"
                     break
                 time.sleep(0.05)
@@ -81,7 +94,9 @@ class GitAdapter:
         target.mkdir(parents=True, exist_ok=True)
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(context.workspace),
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-               "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1", "LC_ALL": "C"}
+               "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1", "LC_ALL": "C",
+               "GIT_ALLOW_PROTOCOL": "https", "GIT_CONFIG_COUNT": "1",
+               "GIT_CONFIG_KEY_0": "http.followRedirects", "GIT_CONFIG_VALUE_0": "false"}
         deadline = time.monotonic() + step["timeout"]
         commands = [
             [git, "init", "--quiet", str(target)],

@@ -79,7 +79,7 @@ def agent_command(args: argparse.Namespace) -> int:
     enrollment = args.enroll_token or os.environ.get("DTF_ENROLLMENT_TOKEN")
     agent = DeviceAgent(
         args.url, args.name, enrollment, token,
-        allow_commands=set(args.allow_command or []), allow_adb_commands=set(args.allow_adb_command or ["getprop", "pm", "am", "dumpsys"]),
+        allow_commands=set(args.allow_command or []), allow_adb_commands=set(args.allow_adb_command or ["getprop", "pm", "dumpsys"]),
         allowed_env=set(args.allow_env or []), allowed_serial_ports=set(args.allow_serial_port or []),
         allow_adb_install=args.allow_adb_install, allow_destructive=args.allow_destructive,
         destructive_devices=set(args.destructive_device or []), destructive_actions=set(args.destructive_action or []),

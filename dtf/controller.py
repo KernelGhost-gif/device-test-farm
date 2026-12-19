@@ -27,12 +27,14 @@ AGENT_TTL_SECONDS = 900
 class ControllerConfig:
     def __init__(self, store: Store, admin_token: str, enrollment_token: str,
                  signing_key: str | None = None, tls_enabled: bool = False) -> None:
-        if not admin_token or not enrollment_token:
-            raise ValueError("admin_token and enrollment_token must be configured")
+        if len(admin_token.encode("utf-8")) < 24 or len(enrollment_token.encode("utf-8")) < 24:
+            raise ValueError("administrator and enrollment credentials must each contain at least 24 bytes")
         self.store = store
         self.admin_token = admin_token
         self.enrollment_token = enrollment_token
         self.signing_key = signing_key or random_secret()
+        if len(self.signing_key.encode("utf-8")) < 32:
+            raise ValueError("DTF_SIGNING_KEY must contain at least 32 bytes")
         self.tls_enabled = tls_enabled
 
 
@@ -146,6 +148,23 @@ def make_server(host: str, port: int, config: ControllerConfig,
                 if self.command == "GET" and path == "/healthz":
                     self._send(200, {"ok": True, "version": __version__})
                     return
+                if self.command == "GET" and path == "/dashboard":
+                    dashboard_path = os.path.join(os.path.dirname(__file__), "dashboard.html")
+                    with open(dashboard_path, "rb") as dashboard_file:
+                        content = dashboard_file.read(256 * 1024 + 1)
+                    if len(content) > 256 * 1024:
+                        raise DTFError("dashboard asset exceeds size limit")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(content)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("X-Frame-Options", "DENY")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.end_headers()
+                    self.wfile.write(content)
+                    return
                 if self.command == "POST" and path == "/v1/agents/register":
                     body = self._json_body()
                     if not constant_time_equal(str(body.get("enrollment_token", "")), config.enrollment_token):
@@ -159,8 +178,11 @@ def make_server(host: str, port: int, config: ControllerConfig,
                     inventory = body.get("inventory", {})
                     if not isinstance(inventory, dict):
                         raise ValidationError("inventory must be a mapping")
+                    max_parallel = body.get("max_parallel", 1)
+                    if not isinstance(max_parallel, int) or isinstance(max_parallel, bool) or not 1 <= max_parallel <= 32:
+                        raise ValidationError("max_parallel must be an integer from 1 to 32")
                     config.store.register_agent(agent_id, str(body.get("name", "agent"))[:120], devices, inventory,
-                                                int(body.get("max_parallel", 1)))
+                                                max_parallel)
                     token = issue_token(config.signing_key, agent_id, "agent", AGENT_TTL_SECONDS, ["heartbeat", "lease", "result", "artifact", "renew"])
                     self._send(201, {"agent_id": agent_id, "token": token, "expires_in": AGENT_TTL_SECONDS})
                     return
@@ -181,19 +203,28 @@ def make_server(host: str, port: int, config: ControllerConfig,
                         if devices is not None:
                             devices = self._validate_devices(devices, allow_empty=True)
                         inventory = body.get("inventory")
-                        config.store.heartbeat(agent_id, devices, inventory)
-                        active_jobs = body.get("active_job_ids", [])
-                        if body.get("active_job_id"):
-                            active_jobs = [*active_jobs, body["active_job_id"]]
+                        if inventory is not None and not isinstance(inventory, dict):
+                            raise ValidationError("inventory must be a mapping")
+                        active_jobs = body.get("active_jobs", [])
                         if not isinstance(active_jobs, list) or len(active_jobs) > 32:
-                            raise ValidationError("active_job_ids must be a list of at most 32 job IDs")
+                            raise ValidationError("active_jobs must contain at most 32 lease records")
+                        for item in active_jobs:
+                            if (not isinstance(item, dict) or set(item) != {"job_id", "lease_token"}
+                                    or not isinstance(item["job_id"], str) or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", item["job_id"])
+                                    or not isinstance(item["lease_token"], str) or not 32 <= len(item["lease_token"]) <= 128):
+                                raise ValidationError("active_jobs entries require a job_id and lease_token")
+                        config.store.heartbeat(agent_id, devices, inventory)
                         cancelled_jobs = []
-                        for active_job in set(str(value) for value in active_jobs):
+                        for item in active_jobs:
+                            active_job = item["job_id"]
                             try:
                                 job = config.store.get_job(active_job)
                                 if job["status"] == "running" and job["agent_id"] == agent_id:
-                                    config.store.extend_lease(agent_id, active_job)
-                                elif job["status"] == "cancelled":
+                                    if job.get("cancel_requested"):
+                                        cancelled_jobs.append(active_job)
+                                    else:
+                                        config.store.extend_lease(agent_id, active_job, item["lease_token"])
+                                else:
                                     cancelled_jobs.append(active_job)
                             except (ConflictError, NotFoundError):
                                 cancelled_jobs.append(active_job)
@@ -209,7 +240,7 @@ def make_server(host: str, port: int, config: ControllerConfig,
                         claims = self._agent("result")
                         agent_id = claims["sub"]
                         body = self._json_body()
-                        job = config.store.finish_job(agent_id, match.group(1), body)
+                        job = config.store.finish_job(agent_id, match.group(1), body, self.headers.get("X-DTF-Lease-Token", ""))
                         self._send(200, job)
                         return
                     match = re.fullmatch(r"/v1/agents/jobs/([A-Za-z0-9-]+)/artifacts/([^/]+)", path)
@@ -219,7 +250,7 @@ def make_server(host: str, port: int, config: ControllerConfig,
                         content = self._read_body(MAX_ARTIFACT_BYTES)
                         digest = self.headers.get("X-DTF-SHA256", "")
                         name = urllib.parse.unquote(match.group(2))
-                        artifact = config.store.add_artifact(agent_id, match.group(1), name, digest, content)
+                        artifact = config.store.add_artifact(agent_id, match.group(1), name, digest, content, self.headers.get("X-DTF-Lease-Token", ""))
                         self._send(201, artifact)
                         return
                     raise NotFoundError("agent endpoint not found")
