@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "device-test-farm"
+version = "0.1.0"
+description = "Self-hosted distributed hardware test orchestration for Linux, Android, serial devices and QEMU"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+authors = [{name = "KernelGhost-gif"}]
+dependencies = ["PyYAML>=6.0"]
+
+[project.optional-dependencies]
+serial = ["pyserial>=3.5"]
+test = ["pytest>=8.0", "coverage>=7.0"]
+
+[project.scripts]
+dtf = "dtf.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["dtf*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"

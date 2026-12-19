@@ -1,0 +1,23 @@
+# Replace the repository URL and full commit hash with a trusted, pinned source revision.
+name: local-python-unit-tests
+selector:
+  kind: linux
+steps:
+  - name: checkout-trusted-source
+    adapter: git
+    action: checkout
+    timeout: 120
+    payload:
+      repository: https://github.com/OWNER/REPOSITORY.git
+      commit: 0000000000000000000000000000000000000000
+      path: source
+  - name: python-version
+    adapter: local
+    cwd: source
+    argv: [python3, --version]
+    timeout: 10
+  - name: project-tests
+    adapter: local
+    cwd: source
+    argv: [python3, -m, pytest, -q]
+    timeout: 180

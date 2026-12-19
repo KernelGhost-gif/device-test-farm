@@ -1,0 +1,18 @@
+name: simulated-linux-validation
+selector:
+  kind: linux
+  capabilities:
+    - simulation
+priority: 10
+max_attempts: 2
+steps:
+  - name: host-reachable
+    adapter: sim
+    action: pass
+    payload: simulated Linux runner is healthy
+  - name: produce-evidence
+    adapter: sim
+    action: write_artifact
+    payload: evidence/health.txt
+artifacts:
+  - evidence/*.txt
